@@ -14,6 +14,8 @@ const int tcrtDoPin = 4;              // TCRT5000 모듈 디지털 출력(DO) �
 const int hcTrigPin = 23;             // 초음파 Trig
 const int hcEchoPin = 19;             // 초음파 Echo
 const int servoPin = 18;              // 서보모터 PWM 핀
+const int ledPin = 14;                // 알람 led 핀
+const int buzzerPin = 25;             // 알람 부저 핀 
 
 // TCRT5000 모듈 출력 기준 (일반적인 LM393 비교기 모듈은 감지 시 LOW 출력)
 const int OBSTACLE_DETECTED_STATE = LOW;
@@ -44,14 +46,24 @@ String rxLine = "";                    // 시리얼 수신 버퍼
 
 void pollSerialCommands();
 
-// [다음 단계 구현 예정] ALERT 1 / ALERT 2 상태에 따른 LED 및 부저 제어
+// ALERT 1 / ALERT 2 상태에 따른 LED 및 부저 제어
 void applyAlertState() {
   if (alertLevel == 1) {
-    // TODO: LED 켜기
+    // LED 켜기
+    digitalWrite(ledPin, HIGH);
   } else if (alertLevel == 2) {
-    // TODO: LED + 부저 켜기
+    // LED + 부저 켜기
+    digitalWrite(ledPin, HIGH);
+    // digitalWrite(buzzerPin, HIGH);
+    // 부저X 테스트 코드
+    delay(100);
+    digitalWrite(ledPin, LOW);
+    delay(100);
+    digitalWrite(ledPin, HIGH);
   } else {
-    // TODO: LED / 부저 끄기
+    // LED / 부저 끄기
+    digitalWrite(ledPin, LOW);
+    // digitalWrite(buzzerPin, LOW);
   }
 }
 
@@ -262,6 +274,8 @@ void setup() {
   pinMode(hcTrigPin, OUTPUT);
   pinMode(hcEchoPin, INPUT);
   pinMode(tcrtDoPin, INPUT_PULLUP);
+  pinMode(ledPin, OUTPUT);
+  pinMode(buzzerPin, OUTPUT);
 
   Serial.println("ESP32 HandsFreeDoor 테스트 시작");
 }
