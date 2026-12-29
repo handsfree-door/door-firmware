@@ -14,6 +14,10 @@ const int tcrtDoPin = 4;              // TCRT5000 모듈 디지털 출력(DO) �
 const int hcTrigPin = 23;             // 초음파 Trig
 const int hcEchoPin = 19;             // 초음파 Echo
 const int servoPin = 18;              // 서보모터 PWM 핀
+const int redLedPin = 26;             // 알람 빨강 led 핀
+const int greenLedPin = 27;           // 알람 초록 led 핀
+const int blueLedPin = 14;            // 알람 파랑 led 핀
+const int buzzerPin = 25;             // 알람 부저 핀 
 
 // TCRT5000 모듈 출력 기준 (일반적인 LM393 비교기 모듈은 감지 시 LOW 출력)
 const int OBSTACLE_DETECTED_STATE = LOW;
@@ -22,6 +26,14 @@ const int DOOR_CLOSE_ANGLE = 0;
 const int DOOR_OPEN_ANGLE = 90;
 const long SAFE_OPEN_DISTANCE_CM = 50; // 사람이 50cm 이내면 부딪힘 방지를 위해 미개방
 const unsigned long DEFAULT_HOLD_MS = 2000;
+
+unsigned long previousAlertMs = 0;            // 알람 토글 기준 시각
+const unsigned long ALERT_INTERVAL_MS = 1000; // 깜빡임/경고음 주기 (1초)
+bool alertOutputOn = false;                   // 현재 알람 출력 상태 (true: 켜짐, false: 꺼짐)
+
+// Common Anode(VCC 공통) RGB LED 기준: ON = Low, OFF = High
+const int LED_ON  = LOW;
+const int LED_OFF = HIGH;
 
 enum MoveResult {
   MOVE_COMPLETED = 0,
@@ -44,14 +56,55 @@ String rxLine = "";                    // 시리얼 수신 버퍼
 
 void pollSerialCommands();
 
-// [다음 단계 구현 예정] ALERT 1 / ALERT 2 상태에 따른 LED 및 부저 제어
-void applyAlertState() {
+// 현재 alertLevel과 alertOutputOn 상태에 맞춰 4개 핀을 항상 명시적으로 갱신
+void applyAlertOutputs() {
+  if (!alertOutputOn || alertLevel == 0) {
+    digitalWrite(redLedPin, LED_OFF);
+    digitalWrite(greenLedPin, LED_OFF);
+    digitalWrite(blueLedPin, LED_OFF);
+    digitalWrite(buzzerPin, LOW);
+    return;
+  }
+
   if (alertLevel == 1) {
-    // TODO: LED 켜기
+    // ALERT 1: 노란색(빨강 + 초록), 부저 OFF
+    digitalWrite(redLedPin, LED_ON);
+    digitalWrite(greenLedPin, LED_ON);
+    digitalWrite(blueLedPin, LED_OFF);
+    digitalWrite(buzzerPin, LOW);
   } else if (alertLevel == 2) {
-    // TODO: LED + 부저 켜기
+    // ALERT 2: 빨간색 + 부저 ON, 초록 OFF
+    digitalWrite(redLedPin, LED_ON);
+    digitalWrite(greenLedPin, LED_OFF);
+    digitalWrite(blueLedPin, LED_OFF);
+    digitalWrite(buzzerPin, HIGH);
+  }
+}
+
+// 시리얼 명령으로 ALERT 단계가 바뀔 때 호출
+void setAlertLevel(int newLevel) {
+  // 라즈베리파이가 같은 ALERT 명령을 반복 송신해도 1초 깜빡임 주기가 리셋되지 않도록 보호
+  if (newLevel == alertLevel) return;
+
+  alertLevel = newLevel;
+  if (alertLevel == 0) {
+    alertOutputOn = false;
   } else {
-    // TODO: LED / 부저 끄기
+    alertOutputOn = true;        // 알람 수신 즉시 ON으로 시작
+    previousAlertMs = millis();
+  }
+  applyAlertOutputs();
+}
+
+// loop()와 서보 이동 중 주기적으로 호출해 1초마다 ON/OFF 토글
+void updateAlertState() {
+  if (alertLevel == 0) return;
+
+  unsigned long currentMs = millis();
+  if (currentMs - previousAlertMs >= ALERT_INTERVAL_MS) {
+    previousAlertMs = currentMs;
+    alertOutputOn = !alertOutputOn;
+    applyAlertOutputs();
   }
 }
 
@@ -105,6 +158,8 @@ MoveResult moveServoWithObstacleCheck(int targetAngle, int stepDelayMs, bool che
 
       // 이동 중 들어오는 명령을 놓치지 않도록 수신만 계속 처리 (서보 정지 없음)
       pollSerialCommands();
+
+      updateAlertState(); // 문이 움직이는 동안에도 알람 깜빡임 유지
 
       if (checkObstacle && isTcrtObstacleDetected()) {
         return MOVE_OBSTRUCTED;
@@ -203,14 +258,11 @@ void handleCommand(String cmd) {
     lastDoorCommand = "CLOSE";
     holdActive = false;
   } else if (cmd == "ALERT 0") {
-    alertLevel = 0;
-    applyAlertState();
+    setAlertLevel(0);
   } else if (cmd == "ALERT 1") {
-    alertLevel = 1;
-    applyAlertState();
+    setAlertLevel(1);
   } else if (cmd == "ALERT 2") {
-    alertLevel = 2;
-    applyAlertState();
+    setAlertLevel(2);
   }
 }
 
@@ -262,13 +314,19 @@ void setup() {
   pinMode(hcTrigPin, OUTPUT);
   pinMode(hcEchoPin, INPUT);
   pinMode(tcrtDoPin, INPUT_PULLUP);
+  pinMode(redLedPin, OUTPUT);
+  pinMode(greenLedPin, OUTPUT);
+  pinMode(blueLedPin, OUTPUT);
+  pinMode(buzzerPin, OUTPUT);
 
+  applyAlertOutputs();  // 초기 소등
   Serial.println("ESP32 HandsFreeDoor 테스트 시작");
 }
 
 void loop() {
   // 시리얼 명령 수신
   pollSerialCommands();
+  updateAlertState();
 
   // [추후 확장] 1단계: 레이더 센서 사람 감지 -> 웹캠 활성화 트리거 자리
 
