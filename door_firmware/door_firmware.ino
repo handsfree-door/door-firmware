@@ -75,6 +75,12 @@ uint8_t consecutiveDetectFrames = 0;
 bool radarPersonDetected = false;
 unsigned long lastPersonSeenMs = 0;
 
+// 레이더 디버그 및 센서 연결 상태 변수
+int16_t debugRadarX = 0;            // 첫 감지 타깃 원시 X좌표 (mm)
+int16_t debugRadarY = 0;            // 첫 감지 타깃 원시 Y좌표 (mm)
+unsigned long radarFrameCount = 0;  // 정상 수신된 레이더 프레임 누적 수
+bool hcConnected = false;           // 초음파 센서 정상 응답 여부
+
 // 문 및 라즈베리파이 명령 상태 변수
 int door = 0;                          // 0: 닫힘, 1: 열림
 int alertLevel = 0;                    // 0: 없음, 1: ALERT 1(LED), 2: ALERT 2(LED + 부저)
@@ -107,7 +113,11 @@ int16_t decodeLd2450Signed(uint16_t raw) {
 
 // 30바이트 정상 프레임에서 최대 3개 타깃 검사
 void processRadarFrame(const uint8_t* frame) {
+  radarFrameCount++;
   bool detectedInFrame = false;
+  bool capturedRaw = false;
+  debugRadarX = 0;
+  debugRadarY = 0;
 
   for (int t = 0; t < 3; t++) {
     int offset = 4 + (t * 8);
@@ -124,7 +134,15 @@ void processRadarFrame(const uint8_t* frame) {
     int16_t xMm = decodeLd2450Signed(rawX);
     int16_t yMm = decodeLd2450Signed(rawY);
 
+    if (!capturedRaw) {
+      debugRadarX = xMm;
+      debugRadarY = yMm;
+      capturedRaw = true;
+    }
+
     if (yMm >= RADAR_MIN_Y_MM && yMm <= RADAR_MAX_Y_MM && abs(xMm) <= RADAR_MAX_ABS_X_MM) {
+      debugRadarX = xMm;
+      debugRadarY = yMm;
       detectedInFrame = true;
       break;
     }
@@ -288,10 +306,30 @@ long measureDistanceCm(long dist) {
   // ESP32 pulseIn() 반환 타입에 맞춰 unsigned long 사용
   unsigned long duration = pulseIn(hcEchoPin, HIGH, 50000);
   if (duration == 0) {
-    Serial.println("[초음파] 측정 실패!");
-    return dist; // 측정 실패 또는 범위 초과 -> 기존값 반환
+    hcConnected = false; // 타임아웃 = 미연결 또는 측정 실패
+    return dist;
   }
+  hcConnected = true;
   return duration * 17 / 1000;
+}
+
+// TCRT5000 연결 및 감지 상태 (-1: 미연결/전원OFF, 0: 정상·장애물 없음, 1: 정상·장애물 감지)
+int getTcrtStatus() {
+  pinMode(tcrtDoPin, INPUT_PULLUP);
+  delayMicroseconds(50);
+  int valUp = digitalRead(tcrtDoPin);
+
+  pinMode(tcrtDoPin, INPUT_PULLDOWN);
+  delayMicroseconds(50);
+  int valDown = digitalRead(tcrtDoPin);
+
+  pinMode(tcrtDoPin, INPUT_PULLUP); // 원래 입력 모드로 복원
+
+  // 선이 빠졌거나 센서 전원이 꺼지면 플로팅 상태라 풀업=HIGH, 풀다운=LOW로 흔들림
+  if (valUp == HIGH && valDown == LOW) {
+    return -1;
+  }
+  return (valUp == OBSTACLE_DETECTED_STATE) ? 1 : 0;
 }
 
 // 서보 이동 함수 (+ 장애물 감시)
@@ -456,16 +494,34 @@ void pollSerialCommands() {
   }
 }
 
-// 문 상태 송신
+// 문 상태 송신 (angle: 서보, tof1: 초음파(cm), tof2: 라인트레이서, reed: 문이 열려있는지 닫혀있는지)
+// + rx/ry: 첫 타깃 레이더 값 원시 좌표(mm), rf: 정상 수신된 레이더 프레임 누적 수, mode: 레이더 감지 on/off
 void sendDoorStateIfDue() {
   unsigned long now = millis();
-  if (now - lastStateReportMs >= 200) { // 0.2초마다 한 줄씩 송신
+  if (now - lastStateReportMs >= 200) { // 0.2초 주기 송신
     lastStateReportMs = now;
-    int reed = (door == 0) ? 1 : 0;
+
+    int angleVal = myservo.attached() ? myservo.read() : -1;
+    long tof1Val = (systemMode == MODE_ACTIVE && hcConnected) ? distance : -1;
+    int tof2Val  = getTcrtStatus();
+    int reedVal  = (door == 0) ? 1 : 0;
+
     Serial.print("STATE angle=");
-    Serial.print(myservo.read());
-    Serial.print(" tof1=-1 tof2=-1 reed=");
-    Serial.println(reed);
+    Serial.print(angleVal);
+    Serial.print(" tof1=");
+    Serial.print(tof1Val);
+    Serial.print(" tof2=");
+    Serial.print(tof2Val);
+    Serial.print(" reed=");
+    Serial.print(reedVal);
+    Serial.print(" rx=");
+    Serial.print(debugRadarX);
+    Serial.print(" ry=");
+    Serial.print(debugRadarY);
+    Serial.print(" rf=");
+    Serial.print(radarFrameCount);
+    Serial.print(" mode=");
+    Serial.println((int)systemMode);
   }
 }
 
@@ -509,6 +565,7 @@ void loop() {
 
   // STANDBY 상태에서는 초음파, 서보, 알람, STATE 송신 등 모든 기능 정지
   if (systemMode == MODE_STANDBY) {
+    sendDoorStateIfDue(); // [디버깅용] STANDBY 상태에서도 레이더 rx, ry, rf 확인
     return;
   }
 
