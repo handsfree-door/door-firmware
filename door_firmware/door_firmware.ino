@@ -2,43 +2,78 @@
 #include <ESP32Servo.h>
 
 // ==========================================
-// TODO:
-// 1. LD2450 레이더센서 감지 및 웹캠 트리거 기능 추가
-// 2. LED/부저 알람 기능 추가
+// IoTProj_HandsFreeDoor - ESP32 펌웨어 (HwControl.ino)
+// - HLK-LD2450 레이더 상시 감지 -> STANDBY / ACTIVE 전환 및 RPi 트리거 송신
+// - 초음파 안전 개방, TCRT5000 장애물 역동작, RGB LED/부저 알람 제어
 // ==========================================
 
 Servo myservo;
 
-// 아두이노 우노 핀 배치
-const int tcrtDoPin = 4;              // TCRT5000 모듈 디지털 출력(DO) 핀
-const int hcTrigPin = 23;             // 초음파 Trig
-const int hcEchoPin = 19;             // 초음파 Echo
-const int servoPin = 18;              // 서보모터 PWM 핀
-const int redLedPin = 26;             // 알람 빨강 led 핀
-const int greenLedPin = 27;           // 알람 초록 led 핀
-const int blueLedPin = 14;            // 알람 파랑 led 핀
-const int buzzerPin = 25;             // 알람 부저 핀 
+// ESP32 핀 배치
+const int tcrtDoPin   = 4;   // TCRT5000 모듈 디지털 출력(DO) 핀
+const int hcTrigPin   = 23;  // 초음파 Trig
+const int hcEchoPin   = 19;  // 초음파 Echo
+const int servoPin    = 18;  // 서보모터 PWM 핀
+const int redLedPin   = 26;  // 알람 빨강 LED 핀
+const int greenLedPin = 27;  // 알람 초록 LED 핀
+const int blueLedPin  = 14;  // 알람 파랑 LED 핀
+const int buzzerPin   = 25;  // 알람 부저 핀
+const int radarRxPin  = 16;  // ESP32 RX2 <- HLK-LD2450 TX
+const int radarTxPin  = 17;  // ESP32 TX2 -> HLK-LD2450 RX
 
 // TCRT5000 모듈 출력 기준 (일반적인 LM393 비교기 모듈은 감지 시 LOW 출력)
 const int OBSTACLE_DETECTED_STATE = LOW;
 
 const int DOOR_CLOSE_ANGLE = 0;
-const int DOOR_OPEN_ANGLE = 90;
+const int DOOR_OPEN_ANGLE  = 90;
 const long SAFE_OPEN_DISTANCE_CM = 50; // 사람이 50cm 이내면 부딪힘 방지를 위해 미개방
 const unsigned long DEFAULT_HOLD_MS = 2000;
 
+// 알람 설정
 unsigned long previousAlertMs = 0;            // 알람 토글 기준 시각
 const unsigned long ALERT_INTERVAL_MS = 1000; // 깜빡임/경고음 주기 (1초)
 bool alertOutputOn = false;                   // 현재 알람 출력 상태 (true: 켜짐, false: 꺼짐)
 
-// Common Anode(VCC 공통) RGB LED 기준: ON = Low, OFF = High
+// Common Anode(VCC 공통) RGB LED 기준: ON = LOW, OFF = HIGH
 const int LED_ON  = LOW;
 const int LED_OFF = HIGH;
 
+// ==========================================
+// HLK-LD2450 레이더 & STANDBY/ACTIVE 설정 (현장 테스트 후 튜닝 가능)
+// ==========================================
+const unsigned long RADAR_BAUD_RATE = 256000;
+const uint8_t RADAR_FRAME_SIZE = 30;
+
+// 유효 감지 영역(mm): 문짝 오감지 및 먼 거리 지나가는 행인 필터링
+const int16_t RADAR_MIN_Y_MM     = 200;   // 전방 최소 0.2m
+const int16_t RADAR_MAX_Y_MM     = 3000;  // 전방 최대 3.0m
+const int16_t RADAR_MAX_ABS_X_MM = 1500;  // 좌우 폭 ±1.5m
+
+// 트리거 및 대기 복귀 조건
+const uint8_t RADAR_TRIGGER_FRAMES = 2;              // 연속 2프레임(약 0.2초) 감지 시 활성화 (노이즈 방지)
+const unsigned long RADAR_NO_PERSON_TIMEOUT_MS = 10000; // 미감지 10초 지속 시 STANDBY 복귀
+
+// ESP32 -> RPi USB 시리얼 트리거 명령어
+const char* RADAR_CMD_ON  = "RADAR ON";
+const char* RADAR_CMD_OFF = "RADAR OFF";
+
+enum SystemMode {
+  MODE_STANDBY = 0, // 평소: 레이더만 동작 (ESP32 기능 + RPi 비활성화)
+  MODE_ACTIVE  = 1  // 감지: ESP32 전체 기능 + RPi 활성화
+};
+
 enum MoveResult {
-  MOVE_COMPLETED = 0,
+  MOVE_COMPLETED  = 0,
   MOVE_OBSTRUCTED = 1
 };
+
+// 시스템 및 레이더 상태 변수
+SystemMode systemMode = MODE_STANDBY;
+uint8_t radarBuf[RADAR_FRAME_SIZE];
+uint8_t radarIdx = 0;
+uint8_t consecutiveDetectFrames = 0;
+bool radarPersonDetected = false;
+unsigned long lastPersonSeenMs = 0;
 
 // 문 및 라즈베리파이 명령 상태 변수
 int door = 0;                          // 0: 닫힘, 1: 열림
@@ -48,13 +83,142 @@ String lastDoorCommand = "NONE";       // 최근 문 제어 명령 ("OPEN", "CLO
 bool holdActive = false;               // HOLD 타이머 활성 여부
 unsigned long holdDurationMs = DEFAULT_HOLD_MS;
 unsigned long holdUntilMs = 0;         // HOLD 만료 시각 (millis 기준)
-unsigned long lastStateReportMs = 0;   // 0.1초(100ms) 주기 STATE 송신 타이머
+unsigned long lastStateReportMs = 0;   // 0.2초(200ms) 주기 STATE 송신 타이머
 unsigned long lastDistanceMs = 0;      // 초음파 100ms 주기 측정 타이머
 long distance = 100;                   // 초음파 거리 (문이 열리지 않는 거리로 초기화)
 
 String rxLine = "";                    // 시리얼 수신 버퍼
 
 void pollSerialCommands();
+void pollRadar();
+
+// ==========================================
+// HLK-LD2450 레이더 파싱 및 상태 전환
+// ==========================================
+
+// HLK-LD2450 부호-크기(Sign-Magnitude) 16비트 디코딩
+// bit 15가 1이면 양수(+(raw & 0x7FFF)), 0이면 음수(-(raw & 0x7FFF))
+int16_t decodeLd2450Signed(uint16_t raw) {
+  if (raw & 0x8000) {
+    return (int16_t)(raw & 0x7FFF);
+  }
+  return -(int16_t)(raw & 0x7FFF);
+}
+
+// 30바이트 정상 프레임에서 최대 3개 타깃 검사
+void processRadarFrame(const uint8_t* frame) {
+  bool detectedInFrame = false;
+
+  for (int t = 0; t < 3; t++) {
+    int offset = 4 + (t * 8);
+    uint16_t rawX     = (uint16_t)frame[offset]     | ((uint16_t)frame[offset + 1] << 8);
+    uint16_t rawY     = (uint16_t)frame[offset + 2] | ((uint16_t)frame[offset + 3] << 8);
+    uint16_t rawSpeed = (uint16_t)frame[offset + 4] | ((uint16_t)frame[offset + 5] << 8);
+    uint16_t distRes  = (uint16_t)frame[offset + 6] | ((uint16_t)frame[offset + 7] << 8);
+
+    // 8바이트 모두 0이면 빈 타깃 슬롯
+    if (rawX == 0 && rawY == 0 && rawSpeed == 0 && distRes == 0) {
+      continue;
+    }
+
+    int16_t xMm = decodeLd2450Signed(rawX);
+    int16_t yMm = decodeLd2450Signed(rawY);
+
+    if (yMm >= RADAR_MIN_Y_MM && yMm <= RADAR_MAX_Y_MM && abs(xMm) <= RADAR_MAX_ABS_X_MM) {
+      detectedInFrame = true;
+      break;
+    }
+  }
+
+  if (detectedInFrame) {
+    if (consecutiveDetectFrames < 255) {
+      consecutiveDetectFrames++;
+    }
+    // 이미 ACTIVE 상태라면 단발 감지라도 타이머 연장, STANDBY에서는 연속 프레임 조건 충족 시 트리거
+    if (systemMode == MODE_ACTIVE || consecutiveDetectFrames >= RADAR_TRIGGER_FRAMES) {
+      radarPersonDetected = true;
+      lastPersonSeenMs = millis();
+    }
+  } else {
+    consecutiveDetectFrames = 0;
+    radarPersonDetected = false;
+  }
+}
+
+// 비차단 UART2 레이더 스트림 수신 (헤더 AA FF 03 00 ~ 테일 55 CC 동기화)
+void pollRadar() {
+  while (Serial2.available() > 0) {
+    uint8_t b = (uint8_t)Serial2.read();
+
+    if (radarIdx == 0) {
+      if (b == 0xAA) radarBuf[radarIdx++] = b;
+    } else if (radarIdx == 1) {
+      if (b == 0xFF) radarBuf[radarIdx++] = b;
+      else radarIdx = (b == 0xAA) ? 1 : 0;
+    } else if (radarIdx == 2) {
+      if (b == 0x03) radarBuf[radarIdx++] = b;
+      else radarIdx = (b == 0xAA) ? 1 : 0;
+    } else if (radarIdx == 3) {
+      if (b == 0x00) radarBuf[radarIdx++] = b;
+      else radarIdx = (b == 0xAA) ? 1 : 0;
+    } else {
+      radarBuf[radarIdx++] = b;
+      if (radarIdx == RADAR_FRAME_SIZE) {
+        if (radarBuf[28] == 0x55 && radarBuf[29] == 0xCC) {
+          processRadarFrame(radarBuf);
+        }
+        radarIdx = 0;
+      }
+    }
+  }
+}
+
+// 알람 제어 함수 선언 (enterStandbyMode에서 호출)
+void setAlertLevel(int newLevel);
+
+void enterActiveMode() {
+  systemMode = MODE_ACTIVE;
+  lastPersonSeenMs = millis();
+  lastDoorCommand = "NONE";
+  holdActive = false;
+  distance = 100;
+  lastDistanceMs = 0;
+  lastStateReportMs = 0;
+
+  Serial.println(RADAR_CMD_ON);
+}
+
+void enterStandbyMode() {
+  systemMode = MODE_STANDBY;
+  setAlertLevel(0);
+  holdActive = false;
+  lastDoorCommand = "NONE";
+  consecutiveDetectFrames = 0;
+  radarPersonDetected = false;
+
+  Serial.println(RADAR_CMD_OFF);
+}
+
+// 레이더 감지 결과를 바탕으로 STANDBY <-> ACTIVE 상태 전환
+void updateSystemMode() {
+  if (systemMode == MODE_STANDBY) {
+    if (radarPersonDetected) {
+      enterActiveMode();
+    }
+  } else {
+    // 사람이 일정 시간 미감지되고, 문이 닫혀 있으며 HOLD/알람이 꺼진 안전 상태일 때만 대기 복귀
+    bool timedOut = (millis() - lastPersonSeenMs >= RADAR_NO_PERSON_TIMEOUT_MS);
+    bool safeToSleep = (door == 0 && !holdActive && alertLevel == 0);
+
+    if (timedOut && safeToSleep) {
+      enterStandbyMode();
+    }
+  }
+}
+
+// ==========================================
+// 알람 / 센서 / 서보 제어
+// ==========================================
 
 // 현재 alertLevel과 alertOutputOn 상태에 맞춰 4개 핀을 항상 명시적으로 갱신
 void applyAlertOutputs() {
@@ -67,7 +231,7 @@ void applyAlertOutputs() {
   }
 
   if (alertLevel == 1) {
-    // ALERT 1: 노란색(빨강 + 초록), 부저 OFF
+    // ALERT 1: 주황색(빨강 + 초록), 부저 OFF
     digitalWrite(redLedPin, LED_ON);
     digitalWrite(greenLedPin, LED_ON);
     digitalWrite(blueLedPin, LED_OFF);
@@ -133,10 +297,9 @@ long measureDistanceCm(long dist) {
 // 서보 이동 함수 (+ 장애물 감시)
 // checkObstacle: true일 때만 이동 중 장애물 확인 (false: 역동작 중)
 MoveResult moveServoWithObstacleCheck(int targetAngle, int stepDelayMs, bool checkObstacle) {
-  int currentAngle = myservo.read();                    // 현재 서보 각도 
-  int step = (targetAngle >= currentAngle) ? 5 : -5;    // 목표 각도가 현재보다 크면 +5도, 작으면 -5도로 문을 여닫는 동작 함께 처리 
+  int currentAngle = myservo.read();                    // 현재 서보 각도
+  int step = (targetAngle >= currentAngle) ? 5 : -5;    // 목표 각도가 현재보다 크면 +5도, 작으면 -5도
 
-  // 실행 테스트 코드
   Serial.print("  -> moveServo 시작: ");
   Serial.print(currentAngle);
   Serial.print(" -> ");
@@ -151,22 +314,22 @@ MoveResult moveServoWithObstacleCheck(int targetAngle, int stepDelayMs, bool che
        angle += step) {
     myservo.write(angle);
 
-    // 대기시간을 20으로 쪼개 장애물을 체크 (최소 1번 이상) / 현재 코드 기준 총 200ms 대기, 20ms마다 체크
+    // 대기시간을 20ms 단위로 쪼개 장애물, 시리얼, 레이더, 알람을 계속 갱신
     int checks = max(1, stepDelayMs / 20);
     for (int d = 0; d < checks; d++) {
       delay(20);
 
-      // 이동 중 들어오는 명령을 놓치지 않도록 수신만 계속 처리 (서보 정지 없음)
-      pollSerialCommands();
-
-      updateAlertState(); // 문이 움직이는 동안에도 알람 깜빡임 유지
+      pollRadar();          // 문 이동 중에도 레이더 버퍼 비우기 및 감지 시간 갱신
+      pollSerialCommands(); // 이동 중 들어오는 명령을 놓치지 않도록 수신 계속 처리
+      updateAlertState();   // 문이 움직이는 동안에도 알람 깜빡임 유지
 
       if (checkObstacle && isTcrtObstacleDetected()) {
         return MOVE_OBSTRUCTED;
       }
     }
   }
-  // 목표 각도가 5의 배수가 아닐 경우 최종 각도 보정 
+
+  // 목표 각도가 5의 배수가 아닐 경우 최종 각도 보정
   myservo.write(targetAngle);
 
   if (checkObstacle && isTcrtObstacleDetected()) {
@@ -231,10 +394,15 @@ void handleCommand(String cmd) {
   cmd.trim();
   if (cmd.length() == 0) return;
 
+  // STANDBY 상태에서는 외부 제어 명령을 실행하지 않고 무시
+  if (systemMode == MODE_STANDBY) {
+    return;
+  }
+
   if (cmd == "OPEN") {
     lastDoorCommand = "OPEN";
     holdActive = false;
-  } else if (cmd.startsWith("HOLD")) {  // OPEN 이후 열린 상태를 유지(대기)하는 역할
+  } else if (cmd.startsWith("HOLD")) {
     // 문이 이미 열려 있을 때(door == 1)만 HOLD 상태로 전환
     if (door == 1) {
       lastDoorCommand = "HOLD";
@@ -266,18 +434,18 @@ void handleCommand(String cmd) {
   }
 }
 
-// 시리얼 수신 받기 
+// 시리얼 수신 받기
 void pollSerialCommands() {
   while (Serial.available() > 0) {
     char c = (char)Serial.read();
     if (c == '\n') {
-      // 명령어 수신 확인
-      Serial.print("라즈베리파이 명령: ");
-      Serial.println(rxLine);
-
+      if (systemMode == MODE_ACTIVE) {
+        Serial.print("라즈베리파이 명령: ");
+        Serial.println(rxLine);
+      }
       handleCommand(rxLine);
       rxLine = "";
-      return; // 명령 1줄 처리 후 loop() 판단 단계를 먼저 거치도록 반환
+      return;
     } else if (c != '\r') {
       if (rxLine.length() < 64) { // 우노 SRAM 보호용 길이 제한 (64bit 이상일 때 비우기)
         rxLine += c;
@@ -288,7 +456,7 @@ void pollSerialCommands() {
   }
 }
 
-// 문 상태 송신 
+// 문 상태 송신
 void sendDoorStateIfDue() {
   unsigned long now = millis();
   if (now - lastStateReportMs >= 200) { // 0.2초마다 한 줄씩 송신
@@ -305,6 +473,10 @@ void setup() {
   Serial.begin(115200);
   rxLine.reserve(66);     // String 반복 할당으로 인한 힙 메모리 파편화 방지
 
+  // HLK-LD2450 레이더 UART2 초기화 (버퍼 여유 확보)
+  Serial2.setRxBufferSize(512);
+  Serial2.begin(RADAR_BAUD_RATE, SERIAL_8N1, radarRxPin, radarTxPin);
+
   // ESP32 하드웨어 PWM(LEDC) 타이머 할당 및 서보 주파수 설정
   ESP32PWM::allocateTimer(0);
   myservo.setPeriodHertz(50);           // SG90 서보 표준 PWM 주파수 50Hz (주기 20ms)
@@ -319,24 +491,34 @@ void setup() {
   pinMode(blueLedPin, OUTPUT);
   pinMode(buzzerPin, OUTPUT);
 
-  applyAlertOutputs();  // 초기 소등
-  Serial.println("ESP32 HandsFreeDoor 테스트 시작");
+  applyAlertOutputs(); // 초기 소등
+
+  // 부팅 직후 STANDBY 상태로 시작함을 RPi에 동기화
+  systemMode = MODE_STANDBY;
+  Serial.println("ESP32 HandsFreeDoor 테스트 시작 (STANDBY)");
+  Serial.println(RADAR_CMD_OFF);
 }
 
 void loop() {
-  // 시리얼 명령 수신
-  pollSerialCommands();
-  updateAlertState();
+  // 1단계: 레이더는 STANDBY / ACTIVE 상관없이 항상 동작
+  pollRadar();
+  updateSystemMode();
 
-  // [추후 확장] 1단계: 레이더 센서 사람 감지 -> 웹캠 활성화 트리거 자리
+  // 시리얼 버퍼는 대기 중에도 비워두어 이전 잔여 명령이 활성화 시 오동작하지 않게 방지
+  pollSerialCommands();
+
+  // STANDBY 상태에서는 초음파, 서보, 알람, STATE 송신 등 모든 기능 정지
+  if (systemMode == MODE_STANDBY) {
+    return;
+  }
+
+  // === 이하 ACTIVE 상태에서만 동작 ===
+  updateAlertState();
 
   // 2단계: 초음파 센서로 일정 거리 유지 확인 (100ms 주기로 측정)
   if (millis() - lastDistanceMs >= 100) {
     lastDistanceMs = millis();
     distance = measureDistanceCm(distance);
-    // Serial.print("[초음파] 거리: ");
-    // Serial.print(distance);
-    // Serial.println(" cm");
   }
   bool safeDistanceForOpen = (distance >= SAFE_OPEN_DISTANCE_CM);
 
@@ -360,6 +542,6 @@ void loop() {
     }
   }
 
-  // 5단계: 0.1초 주기 문 상태 송신
+  // 5단계: 0.2초 주기 문 상태 송신
   sendDoorStateIfDue();
 }
