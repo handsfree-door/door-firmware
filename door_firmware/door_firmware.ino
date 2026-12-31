@@ -315,21 +315,27 @@ long measureDistanceCm(long dist) {
 
 // TCRT5000 연결 및 감지 상태 (-1: 미연결/전원OFF, 0: 정상·장애물 없음, 1: 정상·장애물 감지)
 int getTcrtStatus() {
+  // 1. 기본 풀업 상태에서 장애물 감지(LOW) 먼저 확인
   pinMode(tcrtDoPin, INPUT_PULLUP);
   delayMicroseconds(50);
-  int valUp = digitalRead(tcrtDoPin);
-
-  pinMode(tcrtDoPin, INPUT_PULLDOWN);
-  delayMicroseconds(50);
-  int valDown = digitalRead(tcrtDoPin);
-
-  pinMode(tcrtDoPin, INPUT_PULLUP); // 원래 입력 모드로 복원
-
-  // 선이 빠졌거나 센서 전원이 꺼지면 플로팅 상태라 풀업=HIGH, 풀다운=LOW로 흔들림
-  if (valUp == HIGH && valDown == LOW) {
-    return -1;
+  if (digitalRead(tcrtDoPin) == OBSTACLE_DETECTED_STATE) {
+    return 1;
   }
-  return (valUp == OBSTACLE_DETECTED_STATE) ? 1 : 0;
+
+  // 2. 내부 풀다운으로 핀의 잔류 전하 방전 (0V 초기화)
+  pinMode(tcrtDoPin, INPUT_PULLDOWN);
+  delayMicroseconds(200);
+
+  // 3. 풀다운을 끄고(Hi-Z) 전압 회복 대기 후 아날로그 전압 측정
+  pinMode(tcrtDoPin, INPUT);
+  delayMicroseconds(500);
+  int mv = analogReadMilliVolts(tcrtDoPin);
+
+  // 4. 원래 디지털 입력 모드(INPUT_PULLUP)로 복구
+  pinMode(tcrtDoPin, INPUT_PULLUP);
+  delayMicroseconds(50);
+
+  return (mv >= 400) ? 0 : -1;
 }
 
 // 서보 이동 함수 (+ 장애물 감시)
@@ -506,7 +512,7 @@ void sendDoorStateIfDue() {
     int tof2Val  = getTcrtStatus();
     int reedVal  = (door == 0) ? 1 : 0;
 
-    Serial.print("STATE angle=");
+    Serial.print("STATE [angle=");
     Serial.print(angleVal);
     Serial.print(" tof1=");
     Serial.print(tof1Val);
@@ -514,14 +520,15 @@ void sendDoorStateIfDue() {
     Serial.print(tof2Val);
     Serial.print(" reed=");
     Serial.print(reedVal);
-    Serial.print(" rx=");
+    Serial.print(" | rx=");
     Serial.print(debugRadarX);
     Serial.print(" ry=");
     Serial.print(debugRadarY);
     Serial.print(" rf=");
     Serial.print(radarFrameCount);
     Serial.print(" mode=");
-    Serial.println((int)systemMode);
+    Serial.print((int)systemMode);
+    Serial.println("]");
   }
 }
 
